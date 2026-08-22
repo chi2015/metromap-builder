@@ -1,4 +1,4 @@
-import { useMemo, useEffect, useState, useRef, useCallback } from 'react'
+import { useMemo, useEffect, useLayoutEffect, useState, useRef, useCallback } from 'react'
 import { Stage, Layer, Line, Circle, Text, Group, Rect } from 'react-konva'
 
 const GRID          = 20
@@ -8,6 +8,12 @@ const ST_R_TERM     = 11
 const ST_R_INTER    = 13
 const ST_R_INTER_IN = 8
 const BG            = '#F5F2E8'
+
+// The drawing surface never shrinks below this, but grows past it — in
+// either dimension — once stations are placed near its current edge, so
+// there's always room to keep building.
+const MIN_HEIGHT     = 580
+const CANVAS_PADDING = 160
 
 const snap = v => Math.round(v / GRID) * GRID
 
@@ -63,43 +69,203 @@ function pillTextColor(hex) {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55 ? '#000' : '#fff'
 }
 
+const LABEL_DIST      = 18
+const LABEL_FONT_SIZE = 12
+const LABEL_CHAR_W    = LABEL_FONT_SIZE * 0.6
+
+// Picks the angle (radians) pointing into the largest empty angular sector
+// around a station, so its name label lands clear of every line running
+// through it instead of on top of one. Isolated stations (no edges) default
+// to "upper right", matching the label's original fixed position.
+function pickLabelAngle(angles) {
+  if (!angles || !angles.length) return -Math.PI / 4
+  const sorted = [...angles].sort((a, b) => a - b)
+  let bestGap = -Infinity
+  let bestMid = sorted[0]
+  for (let i = 0; i < sorted.length; i++) {
+    const a1 = sorted[i]
+    const a2 = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + Math.PI * 2
+    const gap = a2 - a1
+    if (gap > bestGap) {
+      bestGap = gap
+      bestMid = a1 + gap / 2
+    }
+  }
+  return bestMid
+}
+
+// Converts a label angle into a Konva <Text> x/y offset (relative to the
+// station's Group), aligning the text so it grows away from the station
+// instead of across it — e.g. a label pointing up bottom-aligns over the
+// anchor point, one pointing left right-aligns, and so on.
+function labelOffset(angle, textLength) {
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  const w = textLength * LABEL_CHAR_W
+  const h = LABEL_FONT_SIZE
+
+  const ax = cos * LABEL_DIST
+  const ay = sin * LABEL_DIST
+
+  const x = cos > 0.35 ? ax : cos < -0.35 ? ax - w : ax - w / 2
+  const y = sin > 0.35 ? ay : sin < -0.35 ? ay - h : ay - h / 2
+  return { x, y }
+}
+
 export default function MapCanvas({
   lines, stations, mode, selectedLineId, connectingFromId,
-  dispatch, onCanvasAddStation,
+  dispatch, onCanvasAddStation, onInsertStationOnEdge,
 }) {
-  const stageRef     = useRef(null)
-  const containerRef = useRef(null)
+  const stageRef       = useRef(null)
+  const viewportRef    = useRef(null)
+  const containerRef   = useRef(null)
+  const linePickerRef  = useRef(null)
+  const contextMenuRef = useRef(null)
   const [hoveredId,   setHoveredId]   = useState(null)
+  const [hoveredEdge, setHoveredEdge] = useState(null)
   const [contextMenu, setContextMenu] = useState(null)
-  const [stageSize,   setStageSize]   = useState({ width: window.innerWidth - 2, height: 580 })
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth - 2)
   const [linePicker,  setLinePicker]  = useState(null)
+  const [linePickerStyle,  setLinePickerStyle]  = useState(null)
+  const [contextMenuStyle, setContextMenuStyle] = useState(null)
 
   const stationMap     = useMemo(() => new Map(stations.map(s => [s.id, s])), [stations])
   const interchangeSet = useMemo(() => buildInterchangeSet(lines), [lines])
   const terminalSet    = useMemo(() => buildTerminalSet(lines), [lines])
 
-  // Core auto-redraw: for every line, map each edge to its pixel coordinates.
-  // When a station moves, React re-renders → useMemo recomputes → Konva redraws.
-  // Result: Map<lineId, Array<[x0,y0,x1,y1]>>
-  const lineEdgesMap = useMemo(() => {
+  // How much room the stations themselves actually need, plus padding for
+  // their labels and connecting lines to breathe — in every direction, not
+  // just right/down, so building toward the top-left also has room to grow.
+  const contentBounds = useMemo(() => {
+    if (!stations.length) return { minX: 0, minY: 0, maxX: 0, maxY: 0 }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const s of stations) {
+      if (s.x < minX) minX = s.x
+      if (s.y < minY) minY = s.y
+      if (s.x > maxX) maxX = s.x
+      if (s.y > maxY) maxY = s.y
+    }
+    return { minX, minY, maxX, maxY }
+  }, [stations])
+
+  // World-space coordinate that maps to the stage's own (0,0) pixel — negative
+  // once content has grown past the top or left edge. The Layer is shifted by
+  // -origin so stations keep using plain world coordinates (station.x/y)
+  // while still rendering inside the stage's always-non-negative pixel grid.
+  const origin = useMemo(() => ({
+    x: Math.min(0, contentBounds.minX - CANVAS_PADDING),
+    y: Math.min(0, contentBounds.minY - CANVAS_PADDING),
+  }), [contentBounds])
+
+  // The drawing surface grows to whichever is bigger: the visible viewport,
+  // or the content's own bounding box (now spanning from `origin` to the
+  // padded far edge). It never shrinks the viewport itself.
+  const stageSize = useMemo(() => ({
+    width:  Math.max(viewportWidth, contentBounds.maxX + CANVAS_PADDING - origin.x),
+    height: Math.max(MIN_HEIGHT,    contentBounds.maxY + CANVAS_PADDING - origin.y),
+  }), [viewportWidth, contentBounds, origin])
+
+  // Stage-pixel pointer position → world (station-model) coordinates.
+  const toWorld = useCallback((pos) => ({ x: pos.x + origin.x, y: pos.y + origin.y }), [origin])
+
+  // Angle (radians) from each station to every station it's directly
+  // connected to, across all lines — used to steer the name label into
+  // whichever direction has no line running through it.
+  const neighborAnglesMap = useMemo(() => {
     const map = new Map()
+    const add = (id, angle) => {
+      if (!map.has(id)) map.set(id, [])
+      map.get(id).push(angle)
+    }
     for (const line of lines) {
-      map.set(line.id, line.edges
-        .map(edge => edgeToPoints(edge, stationMap))
-        .filter(Boolean)
-      )
+      for (const [aId, bId] of line.edges) {
+        const a = stationMap.get(aId)
+        const b = stationMap.get(bId)
+        if (!a || !b) continue
+        const angle = Math.atan2(b.y - a.y, b.x - a.x)
+        add(aId, angle)
+        add(bId, angle + Math.PI)
+      }
     }
     return map
   }, [lines, stationMap])
 
+  // Core auto-redraw: for every line, map each edge to its pixel coordinates
+  // *and* keep the originating [fromId, toId] pair alongside it, so a click
+  // on the rendered segment (insertStation mode) can identify which edge to
+  // split. When a station moves, React re-renders → useMemo recomputes →
+  // Konva redraws. Result: Map<lineId, Array<{ edge, pts: [x0,y0,x1,y1] }>>
+  const lineSegmentsMap = useMemo(() => {
+    const map = new Map()
+    for (const line of lines) {
+      const segments = []
+      for (const edge of line.edges) {
+        const pts = edgeToPoints(edge, stationMap)
+        if (pts) segments.push({ edge, pts })
+      }
+      map.set(line.id, segments)
+    }
+    return map
+  }, [lines, stationMap])
+
+  // Track the visible viewport's width (not the — possibly much larger —
+  // content surface itself) so the stage never shrinks smaller than what's
+  // actually on screen.
   useEffect(() => {
     function onResize() {
-      if (containerRef.current)
-        setStageSize({ width: containerRef.current.offsetWidth, height: 580 })
+      if (viewportRef.current) setViewportWidth(viewportRef.current.offsetWidth)
     }
+    onResize()
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
+
+  // Keep the floating "add to line" picker fully inside the canvas
+  // container instead of letting it overflow past the clipped edge.
+  useLayoutEffect(() => {
+    if (!linePicker || !linePickerRef.current || !containerRef.current) {
+      setLinePickerStyle(null)
+      return
+    }
+    const el = linePickerRef.current
+    const cw = containerRef.current.offsetWidth
+    const ch = containerRef.current.offsetHeight
+    const margin = 8
+    const left = Math.max(margin, Math.min(linePicker.x - el.offsetWidth / 2,  cw - el.offsetWidth  - margin))
+    const top  = Math.max(margin, Math.min(linePicker.y + 12,                  ch - el.offsetHeight - margin))
+    setLinePickerStyle({ left, top })
+  }, [linePicker])
+
+  // Same clamping for the station right-click menu.
+  useLayoutEffect(() => {
+    if (!contextMenu || !contextMenuRef.current || !containerRef.current) {
+      setContextMenuStyle(null)
+      return
+    }
+    const el = contextMenuRef.current
+    const cw = containerRef.current.offsetWidth
+    const ch = containerRef.current.offsetHeight
+    const margin = 8
+    const left = Math.max(margin, Math.min(contextMenu.x, cw - el.offsetWidth  - margin))
+    const top  = Math.max(margin, Math.min(contextMenu.y, ch - el.offsetHeight - margin))
+    setContextMenuStyle({ left, top })
+  }, [contextMenu])
+
+  // The canvas surface can be far bigger than the visible viewport, so the
+  // click that opens a popup isn't guaranteed to leave it on screen — scroll
+  // the viewport (and only the viewport, not the whole page) to reveal it
+  // once its final clamped position has actually been committed to the DOM.
+  useLayoutEffect(() => {
+    if (linePickerStyle) {
+      linePickerRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [linePickerStyle])
+
+  useLayoutEffect(() => {
+    if (contextMenuStyle) {
+      contextMenuRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [contextMenuStyle])
 
   useEffect(() => {
     function onKey(e) {
@@ -128,9 +294,9 @@ export default function MapCanvas({
     setContextMenu(null)
     if (linePicker) { closePicker(); return }
     if (mode !== 'addStation') return
-    const pos = e.target.getStage().getPointerPosition()
+    const pos = toWorld(e.target.getStage().getPointerPosition())
     onCanvasAddStation(snap(pos.x), snap(pos.y))
-  }, [mode, onCanvasAddStation, linePicker, closePicker])
+  }, [mode, onCanvasAddStation, linePicker, closePicker, toWorld])
 
   const handleStationClick = useCallback((e, stationId) => {
     e.cancelBubble = true
@@ -168,6 +334,15 @@ export default function MapCanvas({
     }
   }, [mode, connectingFromId, selectedLineId, lines, dispatch])
 
+  const handleEdgeClick = useCallback((e, lineId, edge) => {
+    e.cancelBubble = true
+    if (mode !== 'insertStation') return
+    setContextMenu(null)
+    const pos = toWorld(e.target.getStage().getPointerPosition())
+    const [fromId, toId] = edge
+    onInsertStationOnEdge(lineId, fromId, toId, snap(pos.x), snap(pos.y))
+  }, [mode, onInsertStationOnEdge, toWorld])
+
   const handleStationDragEnd = useCallback((e, stationId) => {
     dispatch({ type: 'MOVE_STATION_COMMIT', id: stationId, x: snap(e.target.x()), y: snap(e.target.y()) })
   }, [dispatch])
@@ -185,17 +360,18 @@ export default function MapCanvas({
   const closeContextMenu = () => setContextMenu(null)
 
   const cursor =
-    mode === 'addStation' ? 'crosshair' :
-    mode === 'connect'    ? 'cell' :
+    mode === 'addStation'    ? 'crosshair' :
+    mode === 'insertStation' ? 'crosshair' :
+    mode === 'connect'       ? 'cell' :
     'default'
 
   return (
-    <div
-      ref={containerRef}
-      className="canvas-container"
-      style={{ cursor }}
-      onContextMenu={e => e.preventDefault()}
-    >
+    <div ref={viewportRef} className="canvas-viewport" onContextMenu={e => e.preventDefault()}>
+      <div
+        ref={containerRef}
+        className="canvas-container"
+        style={{ cursor, width: stageSize.width, height: stageSize.height }}
+      >
       <Stage
         ref={stageRef}
         width={stageSize.width}
@@ -203,26 +379,37 @@ export default function MapCanvas({
         onClick={handleStageClick}
         onContextMenu={closeContextMenu}
       >
-        <Layer>
-          <Rect name="bg" x={0} y={0} width={stageSize.width} height={stageSize.height} fill={BG} />
+        <Layer x={-origin.x} y={-origin.y}>
+          <Rect name="bg" x={origin.x} y={origin.y} width={stageSize.width} height={stageSize.height} fill={BG} />
 
           {/* Route segments — one <Line> per edge, so connecting A↔B never
               implicitly draws a segment to any third station. */}
           {lines.flatMap(line => {
-            const edgePts = lineEdgesMap.get(line.id) || []
+            const segments = lineSegmentsMap.get(line.id) || []
             const dim = selectedLineId && selectedLineId !== line.id
-            return edgePts.map((pts, i) => (
-              <Line
-                key={`${line.id}-${i}`}
-                points={pts}
-                stroke={line.color}
-                strokeWidth={LINE_W}
-                lineCap="round"
-                lineJoin="round"
-                tension={0}
-                opacity={dim ? 0.35 : 1}
-              />
-            ))
+            return segments.map(({ edge, pts }, i) => {
+              const key = `${line.id}-${i}`
+              const isHovered = mode === 'insertStation' && hoveredEdge === key
+              return (
+                <Line
+                  key={key}
+                  points={pts}
+                  stroke={line.color}
+                  strokeWidth={isHovered ? LINE_W + 6 : LINE_W}
+                  hitStrokeWidth={mode === 'insertStation' ? 24 : undefined}
+                  lineCap="round"
+                  lineJoin="round"
+                  tension={0}
+                  opacity={dim ? 0.35 : 1}
+                  shadowColor={isHovered ? '#FFD300' : undefined}
+                  shadowBlur={isHovered ? 12 : 0}
+                  shadowOpacity={isHovered ? 0.9 : 0}
+                  onClick={mode === 'insertStation' ? (e) => handleEdgeClick(e, line.id, edge) : undefined}
+                  onMouseEnter={mode === 'insertStation' ? () => setHoveredEdge(key) : undefined}
+                  onMouseLeave={mode === 'insertStation' ? () => setHoveredEdge(null) : undefined}
+                />
+              )
+            })
           })}
 
           {/* Stations */}
@@ -233,6 +420,8 @@ export default function MapCanvas({
             const isConnFrom    = connectingFromId === station.id
             const color         = primaryColor(station.id, lines)
             const draggable     = mode === 'select'
+            const labelAngle    = pickLabelAngle(neighborAnglesMap.get(station.id))
+            const label         = labelOffset(labelAngle, station.name.length)
 
             return (
               <Group
@@ -271,7 +460,7 @@ export default function MapCanvas({
 
                 <Text
                   text={station.name}
-                  x={15} y={-6}
+                  x={label.x} y={label.y}
                   fontSize={12}
                   fontFamily="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif"
                   fill="black"
@@ -287,7 +476,11 @@ export default function MapCanvas({
 
       {/* Floating line picker */}
       {linePicker && (
-        <div className="line-picker" style={{ left: linePicker.x, top: linePicker.y }}>
+        <div
+          ref={linePickerRef}
+          className="line-picker"
+          style={linePickerStyle ?? { left: linePicker.x, top: linePicker.y, visibility: 'hidden' }}
+        >
           <p className="line-picker-title">Add to line:</p>
           {lines.map(line => (
             <button
@@ -306,8 +499,9 @@ export default function MapCanvas({
       {/* Station right-click menu */}
       {contextMenu && (
         <div
+          ref={contextMenuRef}
           className="context-menu"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          style={contextMenuStyle ?? { left: contextMenu.x, top: contextMenu.y, visibility: 'hidden' }}
           onMouseLeave={closeContextMenu}
         >
           <button onClick={() => {
@@ -320,9 +514,15 @@ export default function MapCanvas({
           }}>Delete</button>
         </div>
       )}
+      </div>
 
+      {/* Mode hints are pinned to the visible viewport, not the (possibly
+          much larger) scrollable surface, so they stay on screen. */}
       {mode === 'addStation' && (
         <div className="mode-hint">Click anywhere on the map to place a new station</div>
+      )}
+      {mode === 'insertStation' && (
+        <div className="mode-hint">Click a line segment to insert a station on it</div>
       )}
       {mode === 'connect' && !connectingFromId && (
         <div className="mode-hint">Click the first station</div>

@@ -7,6 +7,7 @@ import StationNameModal from './components/StationNameModal'
 import LineNameModal from './components/LineNameModal'
 import './App.css'
 import { TUBE_COLORS } from './constants'
+import { serializeMapToXml, parseMapFromXml } from './mapXml'
 
 // Convert an ordered list of station ids into explicit edges so the seed map
 // matches the edge-based data model used everywhere else.
@@ -85,6 +86,23 @@ function reducer(state, action) {
       return pushHistory({ ...state, stations })
     }
 
+    // Inserts a brand-new station in the middle of an existing edge, splitting
+    // that one edge into two ([from, new] and [new, to]) on the given line.
+    // Other lines that happen to run over the same two stations are untouched.
+    case 'INSERT_STATION_ON_EDGE': {
+      const { lineId, fromId, toId, x, y, name } = action
+      const station = { id: uuid(), name: name || 'New Station', x, y }
+      const lines = state.lines.map(l => {
+        if (l.id !== lineId) return l
+        const edges = l.edges.flatMap(([a, b]) => {
+          const isTargetEdge = (a === fromId && b === toId) || (a === toId && b === fromId)
+          return isTargetEdge ? [[a, station.id], [station.id, b]] : [[a, b]]
+        })
+        return { ...l, edges }
+      })
+      return pushHistory({ ...state, stations: [...state.stations, station], lines })
+    }
+
     case 'DELETE_STATION': {
       return pushHistory({
         ...state,
@@ -98,9 +116,11 @@ function reducer(state, action) {
     }
 
     case 'ADD_LINE': {
-      const usedColors = state.lines.map(l => l.color)
-      const fallback   = TUBE_COLORS.find(c => !usedColors.includes(c.hex))?.hex ?? TUBE_COLORS[0].hex
-      const color      = action.color || fallback
+      const usedColors = state.lines.map(l => l.color.toLowerCase())
+      const fallback   = TUBE_COLORS.find(c => !usedColors.includes(c.hex.toLowerCase()))?.hex ?? TUBE_COLORS[0].hex
+      // Never let a new line silently reuse a colour another line already has.
+      const requested  = action.color && !usedColors.includes(action.color.toLowerCase()) ? action.color : null
+      const color      = requested || fallback
       const line       = { id: uuid(), name: action.name || 'New Line', color, edges: [] }
       return pushHistory({ ...state, lines: [...state.lines, line], selectedLineId: line.id })
     }
@@ -155,6 +175,18 @@ function reducer(state, action) {
       return { ...state, ...snap, past, future }
     }
 
+    // Replaces the whole map (used after loading an XML file). Pushed onto
+    // history so the previously-open map can be undone back into.
+    case 'LOAD_MAP': {
+      return pushHistory({
+        ...state,
+        lines:            action.lines,
+        stations:         action.stations,
+        selectedLineId:   null,
+        connectingFromId: null,
+      })
+    }
+
     case 'SHOW_STATION_MODAL': return { ...state, stationModal: action.stationId }
     case 'HIDE_STATION_MODAL':  return { ...state, stationModal: null }
     case 'SHOW_LINE_MODAL':    return { ...state, lineModal: action.lineId }
@@ -180,6 +212,7 @@ const initialState = {
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState)
   const pendingCoords = useRef(null)
+  const fileInputRef = useRef(null)
 
   useEffect(() => {
     function onKey(e) {
@@ -204,11 +237,24 @@ export default function App() {
     dispatch({ type: 'SHOW_STATION_MODAL', stationId: '__new__' })
   }, [])
 
+  // Clicking a line segment in "insert on line" mode also opens the (shared)
+  // new-station modal, but tags the pending coords with the edge to split so
+  // confirm can route to INSERT_STATION_ON_EDGE instead of plain ADD_STATION.
+  const handleInsertStationOnEdge = useCallback((lineId, fromId, toId, x, y) => {
+    pendingCoords.current = { x, y, insertEdge: { lineId, fromId, toId } }
+    dispatch({ type: 'SHOW_STATION_MODAL', stationId: '__new__' })
+  }, [])
+
   const handleStationModalConfirm = useCallback((name) => {
     if (state.stationModal === '__new__') {
-      const { x, y } = pendingCoords.current || { x: 300, y: 300 }
+      const pending = pendingCoords.current || { x: 300, y: 300 }
       pendingCoords.current = null
-      dispatch({ type: 'ADD_STATION', name, x, y })
+      if (pending.insertEdge) {
+        const { lineId, fromId, toId } = pending.insertEdge
+        dispatch({ type: 'INSERT_STATION_ON_EDGE', lineId, fromId, toId, x: pending.x, y: pending.y, name })
+      } else {
+        dispatch({ type: 'ADD_STATION', name, x: pending.x, y: pending.y })
+      }
     } else {
       dispatch({ type: 'RENAME_STATION', id: state.stationModal, name })
     }
@@ -218,6 +264,47 @@ export default function App() {
   const handleStationModalCancel = useCallback(() => {
     pendingCoords.current = null
     dispatch({ type: 'HIDE_STATION_MODAL' })
+  }, [])
+
+  const handleSaveMap = useCallback(() => {
+    const input = window.prompt('Save map as:', 'metromap')
+    if (input === null) return // cancelled
+
+    const trimmed = input.trim().replace(/[\\/:*?"<>|]/g, '') || 'metromap'
+    const filename = trimmed.toLowerCase().endsWith('.xml') ? trimmed : `${trimmed}.xml`
+
+    const xml = serializeMapToXml(state)
+    const blob = new Blob([xml], { type: 'application/xml' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.click()
+    URL.revokeObjectURL(url)
+  }, [state])
+
+  const handleLoadMapClick = useCallback(() => {
+    fileInputRef.current?.click()
+  }, [])
+
+  const handleLoadMapFile = useCallback((e) => {
+    const file = e.target.files?.[0]
+    e.target.value = '' // allow re-selecting the same file later
+    if (!file) return
+
+    const reader = new FileReader()
+    reader.onload = () => {
+      try {
+        const { stations, lines } = parseMapFromXml(String(reader.result))
+        dispatch({ type: 'LOAD_MAP', stations, lines })
+      } catch (err) {
+        window.alert(`Could not load map: ${err.message}`)
+      }
+    }
+    reader.onerror = () => {
+      window.alert('Could not read the selected file.')
+    }
+    reader.readAsText(file)
   }, [])
 
   const handleLineModalConfirm = useCallback((name, color) => {
@@ -248,6 +335,15 @@ export default function App() {
         canRedo={state.future.length > 0}
         dispatch={dispatch}
         onAddLine={() => dispatch({ type: 'SHOW_LINE_MODAL', lineId: '__new__' })}
+        onSaveMap={handleSaveMap}
+        onLoadMap={handleLoadMapClick}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".xml,application/xml,text/xml"
+        style={{ display: 'none' }}
+        onChange={handleLoadMapFile}
       />
 
       <main className="app-body">
@@ -259,6 +355,7 @@ export default function App() {
           connectingFromId={state.connectingFromId}
           dispatch={dispatch}
           onCanvasAddStation={handleCanvasAddStation}
+          onInsertStationOnEdge={handleInsertStationOnEdge}
         />
       </main>
 

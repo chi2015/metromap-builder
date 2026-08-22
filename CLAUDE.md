@@ -45,6 +45,8 @@ Lines use an **edge-based model**: each line stores an array of `[stationIdA, st
 
 `MapCanvas` uses `react-konva` with a single `Stage > Layer`. Each edge is a separate Konva `<Line>` with exactly 4 points. Konva `Group` components are positioned at `station.x / station.y` (not at 0,0), so all child `Circle` and `Text` elements use relative coordinates. Stations snap to a 20 px grid (`snap` helper). The `Rect name="bg"` covers the whole stage and is the only element that fires `handleStageClick` for addStation mode.
 
+The Stage sits inside two nested divs: an outer `.canvas-viewport` (fixed to the available layout space, `overflow: auto`) and an inner `.canvas-container` (sized in JS to `stageSize`, matching the Stage exactly). `stageSize` is `max(visible viewport, content bounding box + CANVAS_PADDING)` in each dimension, recomputed via `useMemo` off `stations` — so the drawing surface grows automatically as stations are placed or dragged near its current edge, and the outer viewport scrolls to reveal the new area. Mode-hint banners are rendered as children of `.canvas-viewport` (not `.canvas-container`) so they stay pinned to the visible viewport rather than scrolling away with the content.
+
 Station visual types (mutually exclusive, checked in this order):
 1. **Interchange** — appears in edges of ≥ 2 distinct lines (`interchangeSet`): large white circle, black border
 2. **Terminal** — total edge degree of 1 AND not interchange (`terminalSet`): larger solid dot
