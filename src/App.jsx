@@ -51,6 +51,32 @@ function pushHistory(state) {
   }
 }
 
+// Removes a station's edges from one line. If the station was a plain middle
+// stop on that line (exactly two neighbours), its two edges are replaced by a
+// single edge joining those neighbours, so the line stays continuous. Endpoints
+// and branch points (1 or 3+ neighbours) just lose their edges.
+function bridgeOrRemoveStation(line, stationId) {
+  const touching = line.edges.filter(([a, b]) => a === stationId || b === stationId)
+  if (!touching.length) return line
+
+  const kept = line.edges.filter(([a, b]) => a !== stationId && b !== stationId)
+  const neighbours = [...new Set(touching.map(([a, b]) => (a === stationId ? b : a)))]
+  if (neighbours.length !== 2) return { ...line, edges: kept }
+
+  const [n1, n2] = neighbours
+  const alreadyLinked = kept.some(([a, b]) => (a === n1 && b === n2) || (a === n2 && b === n1))
+  if (alreadyLinked) return { ...line, edges: kept }
+
+  // Put the bridge where the first removed edge was, keeping edge order stable.
+  const firstIdx = line.edges.indexOf(touching[0])
+  const edges = []
+  line.edges.forEach((edge, i) => {
+    if (i === firstIdx) edges.push([n1, n2])
+    else if (!touching.includes(edge)) edges.push(edge)
+  })
+  return { ...line, edges }
+}
+
 function reducer(state, action) {
   switch (action.type) {
 
@@ -106,12 +132,10 @@ function reducer(state, action) {
     case 'DELETE_STATION': {
       return pushHistory({
         ...state,
+        connectingFromId: state.connectingFromId === action.id ? null : state.connectingFromId,
+        stationModal:     state.stationModal === action.id ? null : state.stationModal,
         stations: state.stations.filter(s => s.id !== action.id),
-        // Remove every edge that touches the deleted station
-        lines: state.lines.map(l => ({
-          ...l,
-          edges: l.edges.filter(([a, b]) => a !== action.id && b !== action.id),
-        })),
+        lines: state.lines.map(l => bridgeOrRemoveStation(l, action.id)),
       })
     }
 
@@ -372,6 +396,7 @@ export default function App() {
           isNew={state.stationModal === '__new__'}
           onConfirm={handleStationModalConfirm}
           onCancel={handleStationModalCancel}
+          onDelete={() => dispatch({ type: 'DELETE_STATION', id: state.stationModal })}
         />
       )}
 

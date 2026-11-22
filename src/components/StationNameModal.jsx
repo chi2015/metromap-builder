@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 
-export default function StationNameModal({ initialName, isNew, onConfirm, onCancel }) {
+export default function StationNameModal({ initialName, isNew, onConfirm, onCancel, onDelete }) {
   const [name, setName] = useState(initialName)
   const inputRef = useRef(null)
 
@@ -33,6 +33,9 @@ export default function StationNameModal({ initialName, isNew, onConfirm, onCanc
             autoFocus
           />
           <div className="modal-actions">
+            {!isNew && onDelete && (
+              <button type="button" className="modal-btn danger" onClick={onDelete}>Delete</button>
+            )}
             <button type="button" className="modal-btn secondary" onClick={onCancel}>Cancel</button>
             <button type="submit" className="modal-btn primary">
               {isNew ? 'Add Station' : 'Rename'}

@@ -267,6 +267,22 @@ export default function MapCanvas({
     }
   }, [contextMenuStyle])
 
+  // Delete / Backspace removes the station currently under the cursor.
+  useEffect(() => {
+    function onKey(e) {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return
+      const tag = document.activeElement?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (!hoveredId) return
+      e.preventDefault()
+      dispatch({ type: 'DELETE_STATION', id: hoveredId })
+      setHoveredId(null)
+      setContextMenu(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [hoveredId, dispatch])
+
   useEffect(() => {
     function onKey(e) {
       if (e.key === 'Escape' && linePicker) {
@@ -353,6 +369,9 @@ export default function MapCanvas({
 
   const handleContextMenu = useCallback((e, stationId) => {
     e.evt.preventDefault()
+    // Stop the event reaching the Stage's own onContextMenu, which would
+    // immediately close the menu we're about to open.
+    e.cancelBubble = true
     const pos = e.target.getStage().getPointerPosition()
     setContextMenu({ x: pos.x, y: pos.y, stationId })
   }, [])

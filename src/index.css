@@ -284,6 +284,17 @@ body {
   background: #ddd;
 }
 
+/* Destructive action sits on the far left, away from the primary button */
+.modal-btn.danger {
+  margin-right: auto;
+  background: #fdecea;
+  color: #c0392b;
+}
+
+.modal-btn.danger:hover {
+  background: #f9d6d2;
+}
+
 /* ── Line picker (floating panel after two stations are clicked in connect mode) ── */
 .line-picker {
   position: absolute;
