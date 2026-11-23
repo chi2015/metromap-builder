@@ -345,8 +345,19 @@ export default function MapCanvas({
     } else if (lines.length === 0) {
       dispatch({ type: 'SET_CONNECTING_FROM', stationId: null })
     } else {
-      const pos = e.target.getStage().getPointerPosition()
-      setLinePicker({ fromId, toId, x: pos.x, y: pos.y })
+      // Offer only lines that already serve either station; if neither
+      // station is on any line yet, fall back to all lines.
+      const touching = lines.filter(l =>
+        l.edges.some(([a, b]) => a === fromId || b === fromId || a === toId || b === toId)
+      )
+      const candidates = touching.length > 0 ? touching : lines
+      if (candidates.length === 1) {
+        dispatch({ type: 'CONNECT_STATIONS', lineId: candidates[0].id, fromId, toId })
+        dispatch({ type: 'SELECT_LINE', lineId: candidates[0].id })
+      } else {
+        const pos = e.target.getStage().getPointerPosition()
+        setLinePicker({ fromId, toId, lineIds: candidates.map(l => l.id), x: pos.x, y: pos.y })
+      }
     }
   }, [mode, connectingFromId, selectedLineId, lines, dispatch])
 
@@ -396,10 +407,11 @@ export default function MapCanvas({
         width={stageSize.width}
         height={stageSize.height}
         onClick={handleStageClick}
+        onTap={handleStageClick}
         onContextMenu={closeContextMenu}
       >
         <Layer x={-origin.x} y={-origin.y}>
-          <Rect name="bg" x={origin.x} y={origin.y} width={stageSize.width} height={stageSize.height} fill={BG} />
+          <Rect name="bg" x={origin.x} y={origin.y} width={stageSize.width} height={stageSize.height} fill={BG} preventDefault={false} />
 
           {/* Route segments — one <Line> per edge, so connecting A↔B never
               implicitly draws a segment to any third station. */}
@@ -423,7 +435,9 @@ export default function MapCanvas({
                   shadowColor={isHovered ? '#FFD300' : undefined}
                   shadowBlur={isHovered ? 12 : 0}
                   shadowOpacity={isHovered ? 0.9 : 0}
+                  preventDefault={mode === 'insertStation'}
                   onClick={mode === 'insertStation' ? (e) => handleEdgeClick(e, line.id, edge) : undefined}
+                  onTap={mode === 'insertStation' ? (e) => handleEdgeClick(e, line.id, edge) : undefined}
                   onMouseEnter={mode === 'insertStation' ? () => setHoveredEdge(key) : undefined}
                   onMouseLeave={mode === 'insertStation' ? () => setHoveredEdge(null) : undefined}
                 />
@@ -451,23 +465,24 @@ export default function MapCanvas({
                 onDragMove={e => handleStationDragMove(e, station.id)}
                 onDragEnd={e => handleStationDragEnd(e, station.id)}
                 onClick={e => handleStationClick(e, station.id)}
+                onTap={e => handleStationClick(e, station.id)}
                 onContextMenu={e => handleContextMenu(e, station.id)}
                 onMouseEnter={() => setHoveredId(station.id)}
                 onMouseLeave={() => setHoveredId(null)}
               >
                 {isInterchange ? (
                   <>
-                    <Circle radius={ST_R_INTER}    fill="white" stroke="black" strokeWidth={3} />
-                    <Circle radius={ST_R_INTER_IN} fill="white" />
+                    <Circle preventDefault={draggable} radius={ST_R_INTER}    fill="white" stroke="black" strokeWidth={3} />
+                    <Circle preventDefault={draggable} radius={ST_R_INTER_IN} fill="white" />
                   </>
                 ) : isTerminal ? (
-                  <Circle radius={ST_R_TERM} fill={color} stroke="white" strokeWidth={2.5} />
+                  <Circle preventDefault={draggable} radius={ST_R_TERM} fill={color} stroke="white" strokeWidth={2.5} />
                 ) : (
-                  <Circle radius={ST_R} fill={color} stroke="white" strokeWidth={2} />
+                  <Circle preventDefault={draggable} radius={ST_R} fill={color} stroke="white" strokeWidth={2} />
                 )}
 
                 {isConnFrom && (
-                  <Circle radius={ST_R_INTER + 4} stroke="#FFD300" strokeWidth={3} fill="transparent" />
+                  <Circle preventDefault={draggable} radius={ST_R_INTER + 4} stroke="#FFD300" strokeWidth={3} fill="transparent" />
                 )}
 
                 {isHovered && !isConnFrom && (
@@ -478,6 +493,7 @@ export default function MapCanvas({
                 )}
 
                 <Text
+                  preventDefault={draggable}
                   text={station.name}
                   x={label.x} y={label.y}
                   fontSize={12}
@@ -501,7 +517,7 @@ export default function MapCanvas({
           style={linePickerStyle ?? { left: linePicker.x, top: linePicker.y, visibility: 'hidden' }}
         >
           <p className="line-picker-title">Add to line:</p>
-          {lines.map(line => (
+          {lines.filter(line => linePicker.lineIds.includes(line.id)).map(line => (
             <button
               key={line.id}
               className="line-picker-btn"
