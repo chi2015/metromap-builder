@@ -15,6 +15,14 @@ const BG            = '#F5F2E8'
 const MIN_HEIGHT     = 580
 const CANVAS_PADDING = 160
 
+// Fingers are far less precise than a mouse, so touch-first devices get bigger
+// hit areas and need a longer movement before a tap turns into a drag.
+const IS_TOUCH       = window.matchMedia('(pointer: coarse)').matches
+const TOUCH_HIT_R    = 22
+const EDGE_HIT_W     = IS_TOUCH ? 36 : 24
+const DRAG_DISTANCE  = IS_TOUCH ? 10 : 3
+const TAP_SLOP       = 12
+
 const snap = v => Math.round(v / GRID) * GRID
 
 // Each line is now a list of explicit edges: { edges: [[idA, idB], ...] }
@@ -121,6 +129,7 @@ export default function MapCanvas({
   const containerRef   = useRef(null)
   const linePickerRef  = useRef(null)
   const contextMenuRef = useRef(null)
+  const touchStartRef  = useRef(null)
   const [hoveredId,   setHoveredId]   = useState(null)
   const [hoveredEdge, setHoveredEdge] = useState(null)
   const [contextMenu, setContextMenu] = useState(null)
@@ -167,6 +176,21 @@ export default function MapCanvas({
 
   // Stage-pixel pointer position → world (station-model) coordinates.
   const toWorld = useCallback((pos) => ({ x: pos.x + origin.x, y: pos.y + origin.y }), [origin])
+
+  // Touch hit radius per station: finger-sized, but never reaching past the
+  // midpoint to the nearest neighbour, so close stations don't steal taps.
+  const touchRadiusMap = useMemo(() => {
+    const map = new Map()
+    if (!IS_TOUCH) return map
+    for (const s of stations) {
+      let r = TOUCH_HIT_R
+      for (const o of stations) {
+        if (o.id !== s.id) r = Math.min(r, Math.hypot(o.x - s.x, o.y - s.y) / 2)
+      }
+      map.set(s.id, r)
+    }
+    return map
+  }, [stations])
 
   // Angle (radians) from each station to every station it's directly
   // connected to, across all lines — used to steer the name label into
@@ -305,6 +329,23 @@ export default function MapCanvas({
     setLinePicker(null)
   }, [dispatch])
 
+  const handleTouchStart = useCallback((e) => {
+    const t = e.evt.changedTouches[0]
+    touchStartRef.current = { x: t.clientX, y: t.clientY }
+  }, [])
+
+  // Wraps a click handler for use as onTap. After a quick tap the browser also
+  // emits emulated mouse events, which would run the action a second time (undo
+  // a connect selection, or hit the backdrop of the modal that just opened).
+  // Cancelling touchend suppresses them. Scroll gestures are not taps.
+  const asTap = (handler) => (e) => {
+    if (e.evt.cancelable) e.evt.preventDefault()
+    const start = touchStartRef.current
+    const end   = e.evt.changedTouches[0]
+    if (start && Math.hypot(end.clientX - start.x, end.clientY - start.y) > TAP_SLOP) return
+    handler(e)
+  }
+
   const handleStageClick = useCallback((e) => {
     if (e.target !== e.target.getStage() && e.target.name() !== 'bg') return
     setContextMenu(null)
@@ -407,7 +448,8 @@ export default function MapCanvas({
         width={stageSize.width}
         height={stageSize.height}
         onClick={handleStageClick}
-        onTap={handleStageClick}
+        onTap={asTap(handleStageClick)}
+        onTouchStart={handleTouchStart}
         onContextMenu={closeContextMenu}
       >
         <Layer x={-origin.x} y={-origin.y}>
@@ -427,7 +469,7 @@ export default function MapCanvas({
                   points={pts}
                   stroke={line.color}
                   strokeWidth={isHovered ? LINE_W + 6 : LINE_W}
-                  hitStrokeWidth={mode === 'insertStation' ? 24 : undefined}
+                  hitStrokeWidth={mode === 'insertStation' ? EDGE_HIT_W : undefined}
                   lineCap="round"
                   lineJoin="round"
                   tension={0}
@@ -437,7 +479,7 @@ export default function MapCanvas({
                   shadowOpacity={isHovered ? 0.9 : 0}
                   preventDefault={mode === 'insertStation'}
                   onClick={mode === 'insertStation' ? (e) => handleEdgeClick(e, line.id, edge) : undefined}
-                  onTap={mode === 'insertStation' ? (e) => handleEdgeClick(e, line.id, edge) : undefined}
+                  onTap={mode === 'insertStation' ? asTap(e => handleEdgeClick(e, line.id, edge)) : undefined}
                   onMouseEnter={mode === 'insertStation' ? () => setHoveredEdge(key) : undefined}
                   onMouseLeave={mode === 'insertStation' ? () => setHoveredEdge(null) : undefined}
                 />
@@ -453,6 +495,12 @@ export default function MapCanvas({
             const isConnFrom    = connectingFromId === station.id
             const color         = primaryColor(station.id, lines)
             const draggable     = mode === 'select'
+            const dotRadius     = isInterchange ? ST_R_INTER : isTerminal ? ST_R_TERM : ST_R
+            // Only enlarge where stations are the target; in the other modes it
+            // would block taps meant for the map or a line next to a station.
+            const hitRadius     = mode === 'select' || mode === 'connect'
+              ? Math.max(dotRadius, touchRadiusMap.get(station.id) ?? 0)
+              : dotRadius
             const labelAngle    = pickLabelAngle(neighborAnglesMap.get(station.id))
             const label         = labelOffset(labelAngle, station.name.length)
 
@@ -462,32 +510,38 @@ export default function MapCanvas({
                 x={station.x}
                 y={station.y}
                 draggable={draggable}
+                dragDistance={DRAG_DISTANCE}
                 onDragMove={e => handleStationDragMove(e, station.id)}
                 onDragEnd={e => handleStationDragEnd(e, station.id)}
                 onClick={e => handleStationClick(e, station.id)}
-                onTap={e => handleStationClick(e, station.id)}
+                onTap={asTap(e => handleStationClick(e, station.id))}
                 onContextMenu={e => handleContextMenu(e, station.id)}
                 onMouseEnter={() => setHoveredId(station.id)}
                 onMouseLeave={() => setHoveredId(null)}
               >
+                {/* Single hit target for the dot, so a tap never starts on one
+                    circle and ends on another. The visible circles ignore input. */}
+                <Circle preventDefault={draggable} radius={hitRadius + 2} fill="transparent" />
+
                 {isInterchange ? (
                   <>
-                    <Circle preventDefault={draggable} radius={ST_R_INTER}    fill="white" stroke="black" strokeWidth={3} />
-                    <Circle preventDefault={draggable} radius={ST_R_INTER_IN} fill="white" />
+                    <Circle listening={false} radius={ST_R_INTER}    fill="white" stroke="black" strokeWidth={3} />
+                    <Circle listening={false} radius={ST_R_INTER_IN} fill="white" />
                   </>
                 ) : isTerminal ? (
-                  <Circle preventDefault={draggable} radius={ST_R_TERM} fill={color} stroke="white" strokeWidth={2.5} />
+                  <Circle listening={false} radius={ST_R_TERM} fill={color} stroke="white" strokeWidth={2.5} />
                 ) : (
-                  <Circle preventDefault={draggable} radius={ST_R} fill={color} stroke="white" strokeWidth={2} />
+                  <Circle listening={false} radius={ST_R} fill={color} stroke="white" strokeWidth={2} />
                 )}
 
                 {isConnFrom && (
-                  <Circle preventDefault={draggable} radius={ST_R_INTER + 4} stroke="#FFD300" strokeWidth={3} fill="transparent" />
+                  <Circle listening={false} radius={ST_R_INTER + 4} stroke="#FFD300" strokeWidth={3} fill="transparent" />
                 )}
 
                 {isHovered && !isConnFrom && (
                   <Circle
-                    radius={(isInterchange ? ST_R_INTER : isTerminal ? ST_R_TERM : ST_R) + 4}
+                    listening={false}
+                    radius={dotRadius + 4}
                     stroke="rgba(0,0,0,0.3)" strokeWidth={2} fill="transparent"
                   />
                 )}
@@ -563,7 +617,7 @@ export default function MapCanvas({
         <div className="mode-hint">Click the first station</div>
       )}
       {mode === 'connect' && connectingFromId && !linePicker && (
-        <div className="mode-hint">Click the second station — Esc to cancel</div>
+        <div className="mode-hint">Click the second station, or the first again to cancel</div>
       )}
     </div>
   )

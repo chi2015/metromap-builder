@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 
 // Determines whether to use white or black text based on the background colour
 // so that all line labels remain legible (WCAG contrast heuristic)
@@ -14,13 +14,39 @@ function textColor(hex) {
 export default function LineLegend({ lines, selectedLineId, dispatch, onRenameLine }) {
   const [contextMenu, setContextMenu] = useState(null) // { lineId, x, y }
 
+  // Close on a press anywhere outside the menu (touch has no mouseleave).
+  useEffect(() => {
+    if (!contextMenu) return
+    function onDown(e) {
+      if (!e.target.closest?.('.context-menu, .legend-menu-btn')) setContextMenu(null)
+    }
+    document.addEventListener('pointerdown', onDown)
+    return () => document.removeEventListener('pointerdown', onDown)
+  }, [contextMenu])
+
   function selectLine(lineId) {
     dispatch({ type: 'SELECT_LINE', lineId: selectedLineId === lineId ? null : lineId })
   }
 
   function handleContextMenu(e, lineId) {
     e.preventDefault()
-    setContextMenu({ lineId, x: e.clientX, y: e.clientY })
+    openMenu(lineId, e.clientX, e.clientY)
+  }
+
+  // The legend sits at the bottom of the page, so the menu opens upwards.
+  function openMenu(lineId, x, y) {
+    setContextMenu({
+      lineId,
+      left:   Math.max(8, Math.min(x, window.innerWidth - 118)),
+      bottom: window.innerHeight - y,
+    })
+  }
+
+  function handleMenuButton(e, lineId) {
+    e.stopPropagation()
+    if (contextMenu?.lineId === lineId) { closeCtx(); return }
+    const rect = e.currentTarget.getBoundingClientRect()
+    openMenu(lineId, rect.left, rect.top - 4)
   }
 
   function closeCtx() { setContextMenu(null) }
@@ -46,12 +72,22 @@ export default function LineLegend({ lines, selectedLineId, dispatch, onRenameLi
               style={{ '--line-color': line.color, '--line-text': fg }}
               onClick={e => { e.stopPropagation(); selectLine(line.id) }}
               onContextMenu={e => handleContextMenu(e, line.id)}
-              title="Left-click to select · Right-click for options"
+              title="Click to select, then ⋯ for options"
             >
               {/* Coloured pill — mimics the horizontal line bar on real Tube maps */}
               <span className="legend-pill" style={{ background: line.color, color: fg }}>
                 {line.name}
               </span>
+              {isSelected && (
+                <button
+                  type="button"
+                  className="legend-menu-btn"
+                  aria-label={`Options for ${line.name}`}
+                  onClick={e => handleMenuButton(e, line.id)}
+                >
+                  ⋯
+                </button>
+              )}
             </div>
           )
         })}
@@ -60,7 +96,7 @@ export default function LineLegend({ lines, selectedLineId, dispatch, onRenameLi
       {contextMenu && (
         <div
           className="context-menu"
-          style={{ left: contextMenu.x, top: contextMenu.y, position: 'fixed' }}
+          style={{ left: contextMenu.left, bottom: contextMenu.bottom, position: 'fixed' }}
           onMouseLeave={closeCtx}
         >
           <button onClick={() => { onRenameLine(contextMenu.lineId); closeCtx() }}>Rename</button>

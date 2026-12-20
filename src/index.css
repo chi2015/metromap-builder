@@ -12,6 +12,9 @@
 
 html, body { height: 100%; }
 
+/* Drop the browser's wait for a possible double-tap zoom (pan/pinch still work) */
+html, button, input, label, .canvas-container, .legend-item { touch-action: manipulation; }
+
 body {
   font-family: var(--font);
   background: var(--bg-page);
@@ -206,6 +209,25 @@ body {
   letter-spacing: 0.02em;
   white-space: nowrap;
   user-select: none;
+}
+
+/* Rename/delete menu for the selected line */
+.legend-menu-btn {
+  border: none;
+  background: none;
+  padding: 5px 12px 5px 8px;
+  font-size: 1rem;
+  line-height: 1;
+  color: #333;
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .tool-btn, .modal-btn, .line-picker-btn, .line-picker-cancel,
+  .context-menu button, .legend-pill, .legend-menu-btn { min-height: 40px; }
+  .legend-item { display: inline-flex; align-items: center; }
+  .legend-pill { display: inline-flex; align-items: center; }
+  .legend-menu-btn { min-width: 40px; }
 }
 
 /* ── Modals ── */
