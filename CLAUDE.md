@@ -74,3 +74,19 @@ Both `stationModal` and `lineModal` use `'__new__'` as a sentinel to distinguish
 ### CSS
 
 All styles are in `src/index.css`. `src/App.css` only overrides `#root` layout. CSS custom properties: `--bg-page`, `--bg-map` (`#F5F2E8` authentic Tube cream), `--bg-chrome`, `--accent`, `--font`, `--radius`.
+
+## Versioning
+
+Every change that reaches users bumps the app version (`MAJOR.MINOR.PATCH`). Pick the level by the size of the change:
+
+- **Patch** — third number, e.g. `1.4.2` → `1.4.3`. Small changes: bug fixes, text or style tweaks, small UI adjustments, refactors, dependency updates.
+- **Minor** — second number, patch resets: `1.4.2` → `1.5.0`. Bigger changes: a new feature, screen, mode or option, or a noticeable change in behaviour.
+- **Major** — first number, the others reset: `1.4.2` → `2.0.0`. Only for huge changes: a rewrite, a complete redesign, or a change that breaks saved data or file formats. Ask the user before a major bump.
+
+Rules:
+
+- Bump with `npm version patch|minor|major --no-git-tag-version`. It updates `package.json` and `package-lock.json` (both the top-level `version` and `packages[""].version`) together. Don't edit the numbers by hand, and don't let the two files disagree.
+- Bump once per task, at the end, at the highest level the task reached. If this task already bumped the version, don't bump again for follow-up fixes in the same task.
+- No bump for changes that don't touch the built app: `CLAUDE.md`, `README.md`, comments, tooling-only config.
+- The version is shown in the right end of the toolbar help row (`vX.Y.Z`, in `src/components/Toolbar.jsx`). It comes from `__APP_VERSION__`, which `vite.config.js` defines from `package.json`. Never hard-code the number anywhere else.
+- Mention the new version in the commit message and in the summary to the user.

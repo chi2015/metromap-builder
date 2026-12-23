@@ -1,3 +1,4 @@
+/* global __APP_VERSION__ */
 export default function Toolbar({ mode, canUndo, canRedo, dispatch, onAddLine, onSaveMap, onLoadMap }) {
   const btn = (m, label) => (
     <button
@@ -45,6 +46,7 @@ export default function Toolbar({ mode, canUndo, canRedo, dispatch, onAddLine, o
         <span>Select: click to rename, drag to move</span>
         <span>Insert on Line: click a segment to add a station on it</span>
         <span>Connect: pick a line → click stations to extend it</span>
+        <span className="app-version">v{__APP_VERSION__}</span>
       </div>
     </div>
   )

@@ -84,6 +84,11 @@ body {
   gap: 24px;
 }
 
+.toolbar-help .app-version {
+  margin-left: auto;
+  color: #999;
+}
+
 .tool-btn {
   padding: 5px 14px;
   border: 1.5px solid #bbb;
