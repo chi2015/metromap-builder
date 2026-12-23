@@ -25,6 +25,13 @@ const TAP_SLOP       = 12
 
 const snap = v => Math.round(v / GRID) * GRID
 
+// View-only zoom (not part of the map model or undo history). The Stage is
+// scaled by `zoom`; station coordinates stay in unscaled world units.
+const MIN_ZOOM  = 0.25
+const MAX_ZOOM  = 3
+const ZOOM_STEP = 1.25
+const clampZoom = z => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z))
+
 // Each line is now a list of explicit edges: { edges: [[idA, idB], ...] }
 // This function converts one edge to the 4-number array Konva Line expects.
 function edgeToPoints([aId, bId], stationMap) {
@@ -137,6 +144,14 @@ export default function MapCanvas({
   const [linePicker,  setLinePicker]  = useState(null)
   const [linePickerStyle,  setLinePickerStyle]  = useState(null)
   const [contextMenuStyle, setContextMenuStyle] = useState(null)
+  const [zoom, setZoom] = useState(1)
+  // Mirrors `zoom` synchronously, so several wheel/pinch events arriving
+  // before the next render still build on each other.
+  const zoomRef       = useRef(1)
+  // Unscaled stage point that must stay under viewport offset (sx, sy) once
+  // the new zoom has been committed — applied in a layout effect below.
+  const zoomAnchorRef = useRef(null)
+  const pinchRef      = useRef(null)
 
   const stationMap     = useMemo(() => new Map(stations.map(s => [s.id, s])), [stations])
   const interchangeSet = useMemo(() => buildInterchangeSet(lines), [lines])
@@ -169,13 +184,117 @@ export default function MapCanvas({
   // The drawing surface grows to whichever is bigger: the visible viewport,
   // or the content's own bounding box (now spanning from `origin` to the
   // padded far edge). It never shrinks the viewport itself.
+  // Sizes are in world units; the viewport minimums are divided by zoom so a
+  // zoomed-out map still fills the visible area.
   const stageSize = useMemo(() => ({
-    width:  Math.max(viewportWidth, contentBounds.maxX + CANVAS_PADDING - origin.x),
-    height: Math.max(MIN_HEIGHT,    contentBounds.maxY + CANVAS_PADDING - origin.y),
-  }), [viewportWidth, contentBounds, origin])
+    width:  Math.max(viewportWidth / zoom, contentBounds.maxX + CANVAS_PADDING - origin.x),
+    height: Math.max(MIN_HEIGHT / zoom,    contentBounds.maxY + CANVAS_PADDING - origin.y),
+  }), [viewportWidth, contentBounds, origin, zoom])
+
+  // On-screen pixel size of the scaled stage.
+  const pixelSize = { width: stageSize.width * zoom, height: stageSize.height * zoom }
 
   // Stage-pixel pointer position → world (station-model) coordinates.
-  const toWorld = useCallback((pos) => ({ x: pos.x + origin.x, y: pos.y + origin.y }), [origin])
+  const toWorld = useCallback(
+    (pos) => ({ x: pos.x / zoom + origin.x, y: pos.y / zoom + origin.y }),
+    [origin, zoom],
+  )
+
+  // Change zoom while keeping the point under `anchor` (viewport-relative
+  // pixels; defaults to the viewport centre) fixed on screen.
+  const zoomTo = useCallback((next, anchor) => {
+    const vp = viewportRef.current
+    const z0 = zoomRef.current
+    const z  = clampZoom(next)
+    if (!vp || z === z0) return
+    const sx = anchor ? anchor.x : vp.clientWidth  / 2
+    const sy = anchor ? anchor.y : vp.clientHeight / 2
+    // If a previous zoom hasn't been applied yet, use the scroll it will set.
+    const pending = zoomAnchorRef.current
+    const scrollLeft = pending ? pending.px * z0 - pending.sx : vp.scrollLeft
+    const scrollTop  = pending ? pending.py * z0 - pending.sy : vp.scrollTop
+    zoomAnchorRef.current = { sx, sy, px: (scrollLeft + sx) / z0, py: (scrollTop + sy) / z0 }
+    zoomRef.current = z
+    setZoom(z)
+  }, [])
+
+  useLayoutEffect(() => {
+    const a  = zoomAnchorRef.current
+    const vp = viewportRef.current
+    if (!a || !vp) return
+    zoomAnchorRef.current = null
+    vp.scrollLeft = a.px * zoom - a.sx
+    vp.scrollTop  = a.py * zoom - a.sy
+  }, [zoom])
+
+  // Ctrl/Cmd + wheel (and trackpad pinch, which the browser reports as
+  // ctrl + wheel) zooms around the cursor; plain wheel keeps scrolling.
+  // Two-finger pinch on touch screens does the same. Native listeners,
+  // because React's are passive and can't preventDefault.
+  useEffect(() => {
+    const vp = viewportRef.current
+    if (!vp) return
+    const localPoint = (clientX, clientY) => {
+      const r = vp.getBoundingClientRect()
+      return { x: clientX - r.left, y: clientY - r.top }
+    }
+    const touchInfo = (touches) => {
+      const [a, b] = [touches[0], touches[1]]
+      return {
+        dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+        mid:  localPoint((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2),
+      }
+    }
+    function onWheel(e) {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      zoomTo(zoomRef.current * Math.exp(-e.deltaY * 0.01), localPoint(e.clientX, e.clientY))
+    }
+    function onTouchStart(e) {
+      if (e.touches.length !== 2) return
+      // A second finger means pinch, not a station drag that the first began.
+      stageRef.current?.find('Group').forEach(n => n.isDragging() && n.stopDrag())
+      pinchRef.current = { dist: touchInfo(e.touches).dist, zoom: zoomRef.current }
+    }
+    function onTouchMove(e) {
+      const pinch = pinchRef.current
+      if (!pinch || e.touches.length !== 2) return
+      e.preventDefault()
+      const { dist, mid } = touchInfo(e.touches)
+      if (pinch.dist > 0) zoomTo(pinch.zoom * dist / pinch.dist, mid)
+    }
+    function onTouchEnd(e) {
+      if (e.touches.length < 2) pinchRef.current = null
+    }
+    vp.addEventListener('wheel', onWheel, { passive: false })
+    vp.addEventListener('touchstart', onTouchStart, { passive: true })
+    vp.addEventListener('touchmove', onTouchMove, { passive: false })
+    vp.addEventListener('touchend', onTouchEnd)
+    vp.addEventListener('touchcancel', onTouchEnd)
+    return () => {
+      vp.removeEventListener('wheel', onWheel)
+      vp.removeEventListener('touchstart', onTouchStart)
+      vp.removeEventListener('touchmove', onTouchMove)
+      vp.removeEventListener('touchend', onTouchEnd)
+      vp.removeEventListener('touchcancel', onTouchEnd)
+    }
+  }, [zoomTo])
+
+  // Keyboard: + / - / 0 (with or without Ctrl/Cmd, overriding browser zoom).
+  useEffect(() => {
+    function onKey(e) {
+      const tag = document.activeElement?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (e.altKey) return
+      if (e.key === '+' || e.key === '=') zoomTo(zoomRef.current * ZOOM_STEP)
+      else if (e.key === '-' || e.key === '_') zoomTo(zoomRef.current / ZOOM_STEP)
+      else if (e.key === '0') zoomTo(1)
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [zoomTo])
 
   // Touch hit radius per station: finger-sized, but never reaching past the
   // midpoint to the nearest neighbour, so close stations don't steal taps.
@@ -437,16 +556,19 @@ export default function MapCanvas({
     'default'
 
   return (
+    <>
     <div ref={viewportRef} className="canvas-viewport" onContextMenu={e => e.preventDefault()}>
       <div
         ref={containerRef}
         className="canvas-container"
-        style={{ cursor, width: stageSize.width, height: stageSize.height }}
+        style={{ cursor, width: pixelSize.width, height: pixelSize.height }}
       >
       <Stage
         ref={stageRef}
-        width={stageSize.width}
-        height={stageSize.height}
+        width={pixelSize.width}
+        height={pixelSize.height}
+        scaleX={zoom}
+        scaleY={zoom}
         onClick={handleStageClick}
         onTap={asTap(handleStageClick)}
         onTouchStart={handleTouchStart}
@@ -620,5 +742,30 @@ export default function MapCanvas({
         <div className="mode-hint">Click the second station, or the first again to cancel</div>
       )}
     </div>
+
+    {/* Outside the scrolling viewport so it stays fixed in the corner. */}
+    <div className="zoom-controls">
+      <button
+        className="zoom-btn"
+        onClick={() => zoomTo(zoom / ZOOM_STEP)}
+        disabled={zoom <= MIN_ZOOM}
+        title="Zoom out (-)"
+        aria-label="Zoom out"
+      >−</button>
+      <button
+        className="zoom-btn zoom-level"
+        onClick={() => zoomTo(1)}
+        title="Reset zoom (0)"
+        aria-label="Reset zoom"
+      >{Math.round(zoom * 100)}%</button>
+      <button
+        className="zoom-btn"
+        onClick={() => zoomTo(zoom * ZOOM_STEP)}
+        disabled={zoom >= MAX_ZOOM}
+        title="Zoom in (+)"
+        aria-label="Zoom in"
+      >+</button>
+    </div>
+    </>
   )
 }

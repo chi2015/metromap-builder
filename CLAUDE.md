@@ -47,6 +47,8 @@ Lines use an **edge-based model**: each line stores an array of `[stationIdA, st
 
 The Stage sits inside two nested divs: an outer `.canvas-viewport` (fixed to the available layout space, `overflow: auto`) and an inner `.canvas-container` (sized in JS to `stageSize`, matching the Stage exactly). `stageSize` is `max(visible viewport, content bounding box + CANVAS_PADDING)` in each dimension, recomputed via `useMemo` off `stations` — so the drawing surface grows automatically as stations are placed or dragged near its current edge, and the outer viewport scrolls to reveal the new area. Mode-hint banners are rendered as children of `.canvas-viewport` (not `.canvas-container`) so they stay pinned to the visible viewport rather than scrolling away with the content.
 
+**Zoom** is view-only local state in `MapCanvas` (`zoom`, 0.25–3, not in the reducer or undo history). The Stage gets `scaleX/scaleY = zoom` and a pixel size of `stageSize * zoom`; `stageSize` itself stays in world units (viewport minimums divided by zoom). `toWorld` divides pointer positions by `zoom` before adding `origin`. `zoomTo(next, anchor)` keeps the point under the anchor fixed by fixing up the viewport scroll in a layout effect. Inputs: the `.zoom-controls` buttons (rendered outside `.canvas-viewport` so they stay pinned), Ctrl/Cmd + wheel / trackpad pinch, two-finger touch pinch (`.canvas-container` uses `touch-action: pan-x pan-y` so the browser doesn't zoom the page), and the `+` / `-` / `0` keys.
+
 Station visual types (mutually exclusive, checked in this order):
 1. **Interchange** — appears in edges of ≥ 2 distinct lines (`interchangeSet`): large white circle, black border
 2. **Terminal** — total edge degree of 1 AND not interchange (`terminalSet`): larger solid dot
