@@ -86,12 +86,30 @@ function pillTextColor(hex) {
 
 const LABEL_DIST      = 18
 const LABEL_FONT_SIZE = 12
-const LABEL_CHAR_W    = LABEL_FONT_SIZE * 0.6
+const LABEL_FONT      = "'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif"
+// Candidate distances from the station centre; farther ones are only used
+// when every nearer spot collides with something.
+const LABEL_DISTS     = [LABEL_DIST, LABEL_DIST + 10, LABEL_DIST + 24]
+// 8 compass directions, starting at "upper right" (the default).
+const LABEL_ANGLES    = Array.from({ length: 8 }, (_, i) => -Math.PI / 4 + i * Math.PI / 4)
+
+// Real rendered text width, so collision boxes match what's drawn.
+let measureCtx = null
+const widthCache = new Map()
+function textWidth(text) {
+  if (widthCache.has(text)) return widthCache.get(text)
+  if (!measureCtx) {
+    measureCtx = document.createElement('canvas').getContext('2d')
+    measureCtx.font = `${LABEL_FONT_SIZE}px ${LABEL_FONT}`
+  }
+  const w = measureCtx.measureText(text).width
+  widthCache.set(text, w)
+  return w
+}
 
 // Picks the angle (radians) pointing into the largest empty angular sector
-// around a station, so its name label lands clear of every line running
-// through it instead of on top of one. Isolated stations (no edges) default
-// to "upper right", matching the label's original fixed position.
+// around a station — used as a tie-breaker preference, since it's usually the
+// most natural spot. Isolated stations default to "upper right".
 function pickLabelAngle(angles) {
   if (!angles || !angles.length) return -Math.PI / 4
   const sorted = [...angles].sort((a, b) => a - b)
@@ -113,18 +131,92 @@ function pickLabelAngle(angles) {
 // station's Group), aligning the text so it grows away from the station
 // instead of across it — e.g. a label pointing up bottom-aligns over the
 // anchor point, one pointing left right-aligns, and so on.
-function labelOffset(angle, textLength) {
+function labelOffset(angle, w, dist) {
   const cos = Math.cos(angle)
   const sin = Math.sin(angle)
-  const w = textLength * LABEL_CHAR_W
   const h = LABEL_FONT_SIZE
 
-  const ax = cos * LABEL_DIST
-  const ay = sin * LABEL_DIST
+  const ax = cos * dist
+  const ay = sin * dist
 
   const x = cos > 0.35 ? ax : cos < -0.35 ? ax - w : ax - w / 2
   const y = sin > 0.35 ? ay : sin < -0.35 ? ay - h : ay - h / 2
   return { x, y }
+}
+
+// Does segment (x0,y0)-(x1,y1) touch the axis-aligned rect? (Liang–Barsky)
+function segmentHitsRect(x0, y0, x1, y1, r) {
+  const dx = x1 - x0, dy = y1 - y0
+  let t0 = 0, t1 = 1
+  const clip = (p, q) => {
+    if (p === 0) return q >= 0
+    const t = q / p
+    if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t }
+    else       { if (t < t0) return false; if (t < t1) t1 = t }
+    return true
+  }
+  return clip(-dx, x0 - r.x1) && clip(dx, r.x2 - x0) &&
+         clip(-dy, y0 - r.y1) && clip(dy, r.y2 - y0)
+}
+
+function circleHitsRect(cx, cy, rad, r) {
+  const nx = Math.max(r.x1, Math.min(cx, r.x2))
+  const ny = Math.max(r.y1, Math.min(cy, r.y2))
+  return (cx - nx) ** 2 + (cy - ny) ** 2 < rad * rad
+}
+
+const rectsOverlap = (a, b) => a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2
+
+// Greedy label placement: for each station, try every direction × distance
+// and keep the spot with the fewest collisions against line segments, station
+// dots and labels already placed. Most-connected stations go first, since
+// they have the fewest free directions. Returns Map<stationId, {x, y}> of
+// offsets relative to the station.
+function layoutLabels(stations, segments, neighborAnglesMap) {
+  const LINE_PAD = 8 / 2 + 2          // half line width + breathing room
+  const DOT_R    = 13 + 3             // largest station marker + margin
+  const placed   = []
+  const result   = new Map()
+
+  const order = [...stations].sort((a, b) =>
+    (neighborAnglesMap.get(b.id)?.length ?? 0) - (neighborAnglesMap.get(a.id)?.length ?? 0))
+
+  for (const st of order) {
+    if (!st.name) continue
+    const w = textWidth(st.name)
+    const preferred = pickLabelAngle(neighborAnglesMap.get(st.id))
+    const angles = [preferred, ...LABEL_ANGLES]
+    let best = null
+
+    for (let di = 0; di < LABEL_DISTS.length; di++) {
+      for (const angle of angles) {
+        const off = labelOffset(angle, w, LABEL_DISTS[di])
+        const box = {
+          x1: st.x + off.x, y1: st.y + off.y,
+          x2: st.x + off.x + w, y2: st.y + off.y + LABEL_FONT_SIZE,
+        }
+        const lineBox = { x1: box.x1 - LINE_PAD, y1: box.y1 - LINE_PAD, x2: box.x2 + LINE_PAD, y2: box.y2 + LINE_PAD }
+
+        let cost = 0
+        for (const [x0, y0, x1, y1] of segments)
+          if (segmentHitsRect(x0, y0, x1, y1, lineBox)) cost += 1000
+        for (const o of stations)
+          if (circleHitsRect(o.x, o.y, DOT_R, box)) cost += 800
+        for (const p of placed)
+          if (rectsOverlap(box, p)) cost += 600
+
+        // Soft preferences: stay close, and near the natural free direction.
+        cost += di * 20 + (1 - Math.cos(angle - preferred)) * 5
+
+        if (!best || cost < best.cost) best = { cost, off, box }
+      }
+      if (best.cost < 1000 * 0.5) break   // collision-free at this distance
+    }
+
+    placed.push(best.box)
+    result.set(st.id, best.off)
+  }
+  return result
 }
 
 export default function MapCanvas({
@@ -350,6 +442,12 @@ export default function MapCanvas({
     }
     return map
   }, [lines, stationMap])
+
+  const labelLayout = useMemo(() => {
+    const segs = []
+    for (const list of lineSegmentsMap.values()) for (const { pts } of list) segs.push(pts)
+    return layoutLabels(stations, segs, neighborAnglesMap)
+  }, [stations, lineSegmentsMap, neighborAnglesMap])
 
   // Track the visible viewport's width (not the — possibly much larger —
   // content surface itself) so the stage never shrinks smaller than what's
@@ -623,8 +721,7 @@ export default function MapCanvas({
             const hitRadius     = mode === 'select' || mode === 'connect'
               ? Math.max(dotRadius, touchRadiusMap.get(station.id) ?? 0)
               : dotRadius
-            const labelAngle    = pickLabelAngle(neighborAnglesMap.get(station.id))
-            const label         = labelOffset(labelAngle, station.name.length)
+            const label         = labelLayout.get(station.id) ?? { x: LABEL_DIST, y: -LABEL_DIST }
 
             return (
               <Group
@@ -672,8 +769,8 @@ export default function MapCanvas({
                   preventDefault={draggable}
                   text={station.name}
                   x={label.x} y={label.y}
-                  fontSize={12}
-                  fontFamily="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif"
+                  fontSize={LABEL_FONT_SIZE}
+                  fontFamily={LABEL_FONT}
                   fill="black"
                   shadowColor="white"
                   shadowBlur={4}
